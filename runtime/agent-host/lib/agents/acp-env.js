@@ -25,6 +25,7 @@ const BUILTIN_SLUGS = {
   'acp:opencode': 'opencode',
   'acp:qwen': 'qwen',
 };
+const CHANNEL_HOME_LEASES = new Map();
 
 /** Deterministic short slug (<16 chars), matching gateway.js's `backendSlugFor`. */
 export function channelHomeSlug(backendId) {
@@ -94,9 +95,43 @@ export function channelHomeDir(dataRoot, backendId) {
 }
 
 export function cleanChannelHome(dataRoot, backendId) {
+  const dir = channelHomeDir(dataRoot, backendId);
+  const lease = CHANNEL_HOME_LEASES.get(dir);
+  if (lease?.count) {
+    lease.cleanup = true;
+    return;
+  }
   try {
-    rmSync(channelHomeDir(dataRoot, backendId), { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   } catch { /* best-effort cleanup */ }
+}
+
+/** Keeps a generated channel home alive until an ACP child has read it. */
+export function retainChannelHome(dataRoot, backendId) {
+  const dir = channelHomeDir(dataRoot, backendId);
+  const lease = CHANNEL_HOME_LEASES.get(dir) ?? { count: 0, cleanup: false };
+  lease.count += 1;
+  CHANNEL_HOME_LEASES.set(dir, lease);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    lease.count -= 1;
+    if (lease.count > 0 || !lease.cleanup) {
+      if (lease.count === 0) CHANNEL_HOME_LEASES.delete(dir);
+      return;
+    }
+    CHANNEL_HOME_LEASES.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch { /* best-effort cleanup */ }
+  };
+}
+
+/** A new binding supersedes an unbind queued while a child was starting. */
+export function preserveChannelHome(dataRoot, backendId) {
+  const lease = CHANNEL_HOME_LEASES.get(channelHomeDir(dataRoot, backendId));
+  if (lease) lease.cleanup = false;
 }
 
 function primaryModelOf(channel) {
@@ -164,9 +199,10 @@ function ensureOpenCodeConfig(dataRoot, channel, gatewayEndpoint) {
 /** Prepares/refreshes any isolated on-disk config needed by an ACP backend channel binding. */
 export function syncAcpChannelFiles(dataRoot, backendId, channel, { gatewayEndpoint } = {}) {
   if (!channel) {
-    if (backendId === 'acp:gemini' || backendId === 'acp:opencode') cleanChannelHome(dataRoot, backendId);
+    if (backendId === 'acp:gemini' || backendId === 'acp:opencode' || backendId === 'acp:dsh') cleanChannelHome(dataRoot, backendId);
     return;
   }
+  preserveChannelHome(dataRoot, backendId);
   // Never rewrite isolated configs into direct mode while a gateway channel awaits gateway startup.
   if (channel.transport === 'gateway' && !gatewayEndpoint) return;
   if (backendId === 'acp:gemini') ensureGeminiHome(dataRoot);

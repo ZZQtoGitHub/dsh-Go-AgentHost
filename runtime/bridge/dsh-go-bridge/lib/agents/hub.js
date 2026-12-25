@@ -27,6 +27,7 @@
 // prompt at a time, so the hub keeps that queue for it (#hold, #drain) and
 // announces it with the same `pending.changed` events the native queues emit.
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { accessSync, constants, statSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -39,7 +40,8 @@ import { installationOf, installAgent } from './agent-install.js';
 import { CustomAcpAgents, customAgentRow } from './custom-acp.js';
 import { cleanAgentDiagnostic } from './diagnostics.js';
 import { activeApiKey, agyApiKeyEnv, API_KEY_BACKENDS, listApiKeys, removeApiKey, saveApiKey, useApiKey } from './api-keys.js';
-import { attachCustomAcpEnv, attachPresetAcpChannel, channelHomeSlug, cleanChannelHome, resolveAcpChannelEnv, resolveQwenArgs } from './acp-env.js';
+import { attachCustomAcpEnv, attachPresetAcpChannel, channelHomeDir, channelHomeSlug, cleanChannelHome, retainChannelHome, resolveAcpChannelEnv, resolveQwenArgs } from './acp-env.js';
+import { ensureDshChannelModel, peerSetupDefaults, prepareDshChannel } from './dsh-channel.js';
 import { detectOAuth, nativeProtocolOf } from './oauth-detect.js';
 import { Asks, permissionOf } from './asks.js';
 import { AgentError } from './errors.js';
@@ -209,6 +211,7 @@ export class AgentHub {
   #pinnedGatewayRoutes = new Map(); // backendId -> pre-switch gateway route snapshot kept alive for running gateway sessions
   #backendMap;
   #specs = new Map();
+  #dshLaunch = new AsyncLocalStorage();
   #baseCommands = new Map();
   #agyOauthStatus;
   #mcpServers;
@@ -328,6 +331,20 @@ export class AgentHub {
     });
   }
 
+  #resolveDshChannel(module) {
+    const launch = this.#dshLaunch.getStore();
+    if (launch !== undefined) return launch.route;
+    if (typeof module.fileChannelTokens !== 'function') return undefined;
+    const resolved = this.#getChannels(module).resolveForBackend('acp:dsh', { strict: true });
+    if (!resolved) return undefined;
+    return prepareDshChannel({
+      directory: channelHomeDir(this.#dataRoot, 'acp:dsh'),
+      channel: resolved.channel,
+      key: resolved.token,
+      gatewayEndpoint: resolved.channel.transport === 'gateway' ? this.#gateway?.endpointFor('acp:dsh') : undefined,
+    });
+  }
+
   #applyCommandOverride(spec, backendId, fresh = false) {
     const baseCommand = spec.command;
     this.#baseCommands.set(backendId, baseCommand);
@@ -395,7 +412,16 @@ export class AgentHub {
       useInstalledClaudeSdk(module, this.#dataRoot);
       const customSpecs = await this.#custom.list();
       const dshSpec = this.#dshAgent
-        ? this.#applyCommandOverride(attachPresetAcpChannel(DSH_AGENT, { resolveEnv: () => this.#cliEnvDelta() }), 'acp:dsh', true)
+        ? this.#applyCommandOverride(attachPresetAcpChannel(DSH_AGENT, {
+          resolveEnv: () => {
+            const route = this.#resolveDshChannel(module);
+            return { ...this.#cliEnvDelta(), ...(route?.env ?? {}) };
+          },
+          resolveArgs: baseArgs => {
+            const route = this.#resolveDshChannel(module);
+            return route ? [...baseArgs, '--patch', route.patchFile] : [...baseArgs];
+          },
+        }), 'acp:dsh', true)
         : undefined;
       if (dshSpec) this.#specs.set('acp:dsh', dshSpec);
       const specs = [
@@ -404,6 +430,38 @@ export class AgentHub {
         ...customSpecs.map(spec => this.#wrapCustomSpec(module, spec)),
       ];
       const backends = [module.claudeBackend, module.codexBackend, ...specs.map(spec => module.createAcpBackend(spec))];
+      const dsh = backends.find(backend => backend.id === 'acp:dsh');
+      if (dsh && typeof module.fileChannelTokens === 'function') {
+        const open = dsh.open?.bind(dsh), detect = dsh.detect?.bind(dsh);
+        // A version probe may await between reading env and args. Pin both, and
+        // resumed-session reconciliation, to the same route for this invocation.
+        if (open) dsh.open = (target, host) => {
+          const route = this.#resolveDshChannel(module);
+          const releaseHome = route ? retainChannelHome(this.#dataRoot, 'acp:dsh') : undefined;
+          return this.#dshLaunch.run({ route }, async () => {
+            let session;
+            try {
+              session = await open(target, host);
+              if (route) await ensureDshChannelModel(session, route);
+              return session;
+            } catch (error) {
+              if (session) await this.#disposeSession(`acp:dsh/${session.ref.sessionId}`, session);
+              throw error;
+            } finally {
+              releaseHome?.();
+            }
+          });
+        };
+        if (detect) dsh.detect = async host => {
+          await this.#getChannels(module).syncGatewayForBackend('acp:dsh', target => this.#ensureGateway(target));
+          const route = this.#resolveDshChannel(module);
+          const releaseHome = route ? retainChannelHome(this.#dataRoot, 'acp:dsh') : undefined;
+          return this.#dshLaunch.run({ route }, async () => {
+            try { return await detect(host); }
+            finally { releaseHome?.(); }
+          });
+        };
+      }
       const map = new Map(backends.map(backend => [backend.id, backend]));
       this.#backendMap = map;
       return { module, backends: map };
@@ -2289,7 +2347,12 @@ export class AgentHub {
         try {
           if (!sessionId) {
             const defaults = await this.#peerDefaults.of(backendId);
-            await this.#setUp(key, mode ? { model: defaults.model, effort: defaults.effort } : defaults);
+            // ACP applies its channel route during open. Room/peer defaults run
+            // afterward and can otherwise silently switch a bound DSH session
+            // back to deepseek-official before its first prompt.
+            const channelBound = backendId === 'acp:dsh' && Boolean(this.#resolveDshChannel(this.#vendor));
+            const setup = mode ? { model: defaults.model, effort: defaults.effort } : defaults;
+            await this.#setUp(key, peerSetupDefaults(setup, channelBound));
           }
           return key;
         } finally {

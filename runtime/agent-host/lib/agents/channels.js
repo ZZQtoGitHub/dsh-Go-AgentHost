@@ -23,7 +23,7 @@ import {
 import { syncAcpChannelFiles } from './acp-env.js';
 
 const ONE_ROUTE_NATIVE = ['claude', 'codex', 'acp:agy'];
-const ACP_BOUND_BUILTIN = ['acp:gemini', 'acp:opencode', 'acp:qwen'];
+const ACP_BOUND_BUILTIN = ['acp:gemini', 'acp:opencode', 'acp:qwen', 'acp:dsh'];
 export const CHANNEL_TARGETS = [...ONE_ROUTE_NATIVE, 'acp:pi', ...ACP_BOUND_BUILTIN];
 
 // Native direct protocol each single-protocol agent speaks without the gateway.
@@ -96,6 +96,7 @@ function fitsOf(channel, offers, targetIds, auth) {
   const isGateway = channel.transport === 'gateway';
   return targetIds.filter(backend => {
     if (backend === 'acp:pi') return piRoute(channel, offers, auth) !== undefined;
+    if (backend === 'acp:dsh') return hasEndpoints && Boolean(primaryModelOf(channel));
     if (isGateway) return hasEndpoints;
     if (backend === 'claude') return channel.endpoints.anthropic !== undefined;
     if (backend === 'codex') return channel.endpoints.responses !== undefined;
@@ -604,7 +605,7 @@ export class ModelChannels {
   }
 
   /** Synchronously resolves the active channel + real API key + fallbacks for `backendId`. */
-  resolveForBackend(backendId) {
+  resolveForBackend(backendId, { strict = false } = {}) {
     const store = this.#readStore();
     let channel;
     if (isNativeBacked(backendId)) {
@@ -620,9 +621,11 @@ export class ModelChannels {
     } else if (isAcpBound(backendId)) {
       const id = store.bindings[backendId];
       if (id) channel = store.channels.find(ch => ch.id === id);
+      if (id && !channel && strict) throw new AgentError('unknown-channel', 'this agent\'s bound shared channel no longer exists');
     }
     if (!channel) return null;
     const key = this.#key(channel);
+    if (!key && strict) throw new AgentError('missing-key', 'this agent\'s shared channel has no saved API key on this host');
     if (!key) return null;
     return this.#resolvedEntry(channel, key, store.channels);
   }
