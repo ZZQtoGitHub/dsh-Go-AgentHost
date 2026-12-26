@@ -4,7 +4,20 @@ DSH Go 的独立外部 agent 主机，常驻管理 Claude Code、Codex 和 ACP �
 观察者断开只取消订阅，会话继续运行；重新连接后可以附着到同一会话。
 运行需要 Node.js 22 或更新版本，包本身没有 npm 运行时依赖。
 
+## 个人版与官方客户端
+
+从本仓库的 `runtime/agent-host` 运行 `node bin/dsh-go-agents.js serve`，或使用此版本的后台程序。
+个人版沿用原版 v1 会话、通道和模型选择界面，不需要重建客户端。启动时检查所绑定的单一共享通道；
+在模型通道备注中填入 `@用途 代码=模型ID;审查=另一个模型ID` 可标记模型卡片，不会自动切换。
+重连先附加，不自动唤醒或重发。Claude、Codex 和 DSH ACP 使用至多 256 组最近的会话、目录、
+通道匹配摘要（`recent-work.json`）复核历史唤醒；不记录正文。详情和安装覆盖风险见仓库根 README。
+
+`serve --personal off` 关闭这些行为。`serve --data <独立目录> --personal ABC` 还会显式开放
+高级路由、推荐和收藏接口，限回环监听，对此 Host 上所有已授权连接生效，日常使用无需开启。
+
 ## 安装和启动
+
+以下 npm 命令安装公共发行包，不保证包含个人版改动：
 
 ```sh
 npm install -g dsh-go-agent-host
@@ -31,7 +44,7 @@ dsh-go-agents status   # 是否在运行，没有运行时退出码为 1
 dsh-go-agents stop     # 结束它和它管理的 agent
 ```
 
-`start` 接受和 `serve` 相同的参数。关掉终端不影响它，但重启电脑后要重新启动。
+`start` 可转交监听地址、端口和数据目录，不接受 `--personal`。关掉终端不影响它，未启用自启动时重启电脑后要重新启动。
 
 同一个数据目录只有一个 host。运行中的 host 把地址、令牌和进程号写在数据目录的
 `host.json`（0600），本机程序靠它找到 host；正常退出时删除，异常退出留下的文件

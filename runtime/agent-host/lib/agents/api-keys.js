@@ -193,15 +193,18 @@ export function deactivateApiKey(module, backend, dir, debug) {
 }
 
 /** The active key as the backend list names it; listing never opens the credential store. */
-export function activeApiKey(dir, backend) {
+export function activeApiKey(dir, backend, { strict = false } = {}) {
   const agy = backend === 'acp:agy';
   let data;
   try {
     data = JSON.parse(readFileSync(join(dir, agy ? 'api-keys.json' : 'channels.json'), 'utf8'));
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw storeFailed();
     return undefined;
   }
   const rows = agy ? data?.keys : data?.channels;
+  if (strict && (!Array.isArray(rows) || (data.active != null && (typeof data.active !== 'string'
+      || rows.filter(row => row?.id === data.active).length !== 1)))) throw storeFailed();
   const channel = typeof data?.active === 'string' && Array.isArray(rows)
     ? rows.find(row => row?.id === data.active) : undefined;
   return channel === undefined ? undefined : { id: channel.id, name: channel.name || channel.id };

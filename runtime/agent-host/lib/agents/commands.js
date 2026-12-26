@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BadAnswer } from './asks.js';
 import { AgentError } from './hub.js';
+import { routeFields, routeId } from './route-model.js';
+import { workCommands } from './work-recovery.js';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
 const TARGET_KINDS = new Set(['create', 'resume']);
@@ -83,16 +85,64 @@ function channelIdOf(message, optional = false) {
   return id;
 }
 
+// As with channelId, `id` belongs to the transport. Never derive a resource ID from it.
+function routeRequest(message, save = false) {
+  try {
+    const { routeId: id, channelId, model, backendIds, capabilities, policy } = message;
+    return save ? routeFields({ id, channelId, model, backendIds, capabilities, policy }) : routeId(id);
+  } catch (error) {
+    if (error instanceof TypeError) throw bad(error.message);
+    throw error;
+  }
+}
+
+function routePlanningCommands(hub) {
+  // These are read-only, even when the management commands are also enabled.
+  function check(message, recheck) {
+    const allowed = recheck ? ['id', 'op', 'criteria', 'selection'] : ['id', 'op', 'criteria'];
+    if (Object.keys(message).some(field => !allowed.includes(field))) throw bad('unsupported route planning field');
+  }
+  return {
+    async 'route-plan'(message) {
+      check(message, false);
+      return fitting(message, await hub.planRoutes(message.criteria), 'routes-too-large', 'route plan');
+    },
+    async 'route-recheck'(message) {
+      check(message, true);
+      return fitting(message, await hub.recheckRoute(message.criteria, message.selection), 'route-too-large', 'route check');
+    },
+  };
+}
+
+function personalRouteCommands(hub) {
+  return {
+    async routes(message = {}) {
+      // A conflict needs a fresh version even if preflight fails or the full list won't fit.
+      const id = message.routeId === undefined ? undefined : routeRequest(message);
+      return fitting(message, await hub.routeStatus(id), 'routes-too-large', 'route status');
+    },
+    async 'route-save'(message) {
+      return hub.saveRoute(routeRequest(message, true), message.expectedUpdatedAt);
+    },
+    async 'route-remove'(message) {
+      return { removed: await hub.removeRoute(routeRequest(message), message.expectedUpdatedAt) };
+    },
+    async 'route-resolve'(message) {
+      return fitting(message, await hub.resolveRoute(routeRequest(message)), 'route-too-large', 'route metadata');
+    },
+  };
+}
+
 /** Default unary snapshot: briefly borrow an attachment and retain no listener. */
-export async function agentSnapshot(hub, key) {
-  const attach = await hub.prepareAttachment(key);
+export async function agentSnapshot(hub, key, instanceId) {
+  const attach = await hub.prepareAttachment(key, instanceId);
   const { detach, ...view } = attach(() => {});
   detach();
   return view;
 }
 
 export function createAgentCommands(hub, {
-  attach = key => agentSnapshot(hub, key),
+  attach = (key, instanceId) => agentSnapshot(hub, key, instanceId),
   push = () => {},
   catalog = async (backend, { cwd, locale }) => ({ sessions: await hub.sessions(backend, { cwd, locale }) }),
 } = {}) {
@@ -280,6 +330,9 @@ export function createAgentCommands(hub, {
       if (!route && route !== null) throw bad('route must be a DSH route id or null');
       return hub.channelDsh(channelIdOf(message), route);
     },
+    ...(hub.personalRoutesEnabled === true ? personalRouteCommands(hub) : {}),
+    ...(hub.routePlanningEnabled === true ? routePlanningCommands(hub) : {}),
+    ...(hub.workRecovery ? workCommands(hub, attach) : {}),
     async list(message) {
       const listOpts = {
         locale: message.lang,
@@ -341,7 +394,12 @@ export function createAgentCommands(hub, {
       const backendId = str(message.backend, 128);
       if (!backendId) throw bad('backend is required');
       const mode = str(message.mode, 128) || undefined;
-      const key = await hub.start({ backendId, target: targetOf(message.target), locale: message.lang, ...(mode ? { mode } : {}) });
+      const options = { backendId, target: targetOf(message.target), locale: message.lang, ...(mode ? { mode } : {}) };
+      if (hub.clientRecoveryEnabled === true) {
+        const { key, instanceId } = await hub.openForClient(options);
+        return message.feed === true ? hub.view(key, instanceId) : attach(key, instanceId);
+      }
+      const key = await hub.start(options);
       return message.feed === true ? hub.view(key) : attach(key);
     },
     // `feed`: the client reads the session's feed over its link, so only the rest is answered.

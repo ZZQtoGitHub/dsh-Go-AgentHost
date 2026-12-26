@@ -21,6 +21,8 @@ import {
   removeApiKey, restorePiOAuth, storeFailed, writeJson,
 } from './api-keys.js';
 import { syncAcpChannelFiles } from './acp-env.js';
+import { dshChannelModel, dshChannelProtocol } from './dsh-channel.js';
+import { noteHints } from './model-hints.js';
 
 const ONE_ROUTE_NATIVE = ['claude', 'codex', 'acp:agy'];
 const ACP_BOUND_BUILTIN = ['acp:gemini', 'acp:opencode', 'acp:qwen', 'acp:dsh'];
@@ -76,6 +78,7 @@ export function targetIdsOf(backends) {
 
 const isNativeBacked = backend => ONE_ROUTE_NATIVE.includes(backend);
 const isAcpBound = backend => ACP_BOUND_BUILTIN.includes(backend) || backend.startsWith('acp:custom-');
+export const hasSingleChannel = backend => isNativeBacked(backend) || isAcpBound(backend);
 const primaryModelOf = channel => channel.modelSlots?.default || channel.models?.[0];
 
 /** How pi takes the channel: its own provider's key login, a custom endpoint, or not at all. */
@@ -335,25 +338,29 @@ function chosenProtocolOf(channel, backendId) {
 }
 
 /** Read-only summary of the active channel for `hub.list()`, without opening the credential store. */
-export function activeChannelSummary(file, dirOf, backendId) {
+export function activeChannelSummary(file, dirOf, backendId, { strict = false } = {}) {
   let store;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (strict && (!Array.isArray(parsed?.channels) || (parsed.bindings !== undefined && !isObject(parsed.bindings)))) throw storeFailed();
     store = {
       channels: Array.isArray(parsed?.channels) ? parsed.channels : [],
       bindings: isObject(parsed?.bindings) ? parsed.bindings : {},
     };
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw storeFailed();
     store = { channels: [], bindings: {} };
   }
   let channel;
   let fallback;
   if (isNativeBacked(backendId)) {
-    const active = activeApiKey(dirOf(backendId), backendId);
+    const active = activeApiKey(dirOf(backendId), backendId, { strict });
     if (!active) return null;
-    channel = store.channels.find(ch => nativeId(ch, backendId) === active.id);
+    if (strict && store.channels.filter(ch => ch && nativeId(ch, backendId) === active.id).length > 1) throw storeFailed();
+    channel = store.channels.find(ch => ch && nativeId(ch, backendId) === active.id);
     if (!channel) fallback = active;
   } else if (backendId === 'acp:pi') {
+    if (strict) throw storeFailed(); // No single active binding in a multi-provider profile.
     const providers = (() => {
       try { return readPiJson(piFile('models.json')).providers ?? {}; } catch { return {}; }
     })();
@@ -362,11 +369,24 @@ export function activeChannelSummary(file, dirOf, backendId) {
     if (!channel) return null;
   } else if (isAcpBound(backendId)) {
     const id = store.bindings[backendId];
+    if (strict && id !== undefined) {
+      if (!text(id, 128)) throw storeFailed();
+      const count = store.channels.filter(ch => ch?.id === id).length;
+      if (!count) throw new AgentError('unknown-channel', 'The bound channel is missing. Select a channel in Model Channels.');
+      if (count !== 1) throw storeFailed();
+    }
     if (!id) return null;
-    channel = store.channels.find(ch => ch.id === id);
+    channel = store.channels.find(ch => ch?.id === id);
     if (!channel) return null;
   } else {
+    if (strict) throw storeFailed();
     return null;
+  }
+  if (strict) {
+    if (channel && (!text(channel.id, 128) || store.channels.filter(ch => ch?.id === channel.id).length !== 1
+        || (channel.transport !== undefined && !TRANSPORTS.has(channel.transport)))) throw storeFailed();
+    return channel ? { id: channel.id, transport: channel.transport ?? 'direct', source: 'shared' }
+      : { id: fallback.id, transport: 'direct', source: 'native' };
   }
   if (!channel) {
     return { id: fallback.id, name: fallback.name, transport: 'direct', protocol: ROUTE[backendId] ?? null, host: null };
@@ -571,6 +591,63 @@ export class ModelChannels {
     const authHeader = raw.authHeader !== undefined ? (authHeaderOf(raw.authHeader) ?? 'auto') : (saved?.authHeader ?? 'auto');
     const headers = raw.headers !== undefined ? (headersOf(raw.headers) ?? {}) : (saved?.headers ?? {});
     return { protocol, baseUrl, apiKey, ...(model ? { model } : {}), authHeader, headers, probe };
+  }
+
+  // Unlike list(), inspection must not adopt native profiles or probe providers.
+  routeMetadata(ids, targetIds, { hints = false } = {}) {
+    const rows = new Map();
+    for (const ch of this.#readStore().channels) {
+      if (!ids.has(ch?.id)) continue;
+      const { id, models = [], transport = 'direct', endpoints = {} } = ch;
+      // A malformed or ambiguous channel must not expose arbitrary objects or
+      // break review of unrelated routes. Never guess 'direct' for bad data.
+      if (rows.has(id) || !TRANSPORTS.has(transport) || !Array.isArray(models) || models.length > 1000
+          || !models.every(model => text(model, 256))) {
+        rows.set(id, { id, failed: true });
+        continue;
+      }
+      try {
+        // Reuse the save validators before any local credential lookup: a key
+        // named 'responses' alone does not make a damaged address usable.
+        const gateway = transport === 'gateway';
+        const checked = endpointsOf(this.#module, endpoints, { allowEmpty: gateway, allowLanHttp: gateway });
+        const modelSlots = modelSlotsOf(ch.modelSlots);
+        const authHeader = authHeaderOf(ch.authHeader);
+        headersOf(ch.headers);
+        extraEnvOf(ch.extraEnv);
+        fallbackIdsOf(ch.fallbackIds, id);
+        const offered = new Set(models);
+        if (modelSlots?.default) offered.add(modelSlots.default);
+        // Only locally verifiable endpoint fits. Do not enumerate Pi logins or
+        // speculate about a provider-only sign-in. Never project the addresses.
+        const source = { models, endpoints: checked, transport, modelSlots, authHeader };
+        const fits = fitsOf(source, undefined, targetIds).filter(backend =>
+          backend !== 'acp:dsh' || (dshChannelModel(source) && dshChannelProtocol(source)));
+        rows.set(id, { id, transport, models: [...offered], available: Boolean(this.#key(ch)), fits,
+          ...(hints ? { hints: noteHints(ch.note, primaryModelOf(source)) } : {}) });
+      } catch {
+        // Local lookup errors can contain details that must not cross the channel.
+        rows.set(id, { id, failed: true });
+      }
+    }
+    return [...rows.values()];
+  }
+
+  // Validate only the selected shared channel, never a provider login or an
+  // unrelated channel. A cold gateway is started later by the normal launcher.
+  checkLaunch(backendId, binding) {
+    if (binding?.source !== 'shared') return;
+    const [meta] = this.routeMetadata(new Set([binding.id]), [backendId]);
+    if (!meta || meta.failed || meta.transport !== binding.transport) {
+      throw new AgentError('channel-inspection-failed', 'Check the selected channel configuration in Model Channels.');
+    }
+    if (!meta.available) throw new AgentError('missing-key', 'Save a key for the selected channel in Model Channels.');
+    if (backendId === 'acp:dsh' && !meta.models.length) {
+      throw new AgentError('channel-model-required', 'Choose a default model for the DSH channel in Model Channels.');
+    }
+    if (!meta.fits.includes(backendId)) {
+      throw new AgentError('channel-unfit', 'Check the selected channel protocol, authentication and models for this agent.');
+    }
   }
 
   async list(targetIds = CHANNEL_TARGETS) {

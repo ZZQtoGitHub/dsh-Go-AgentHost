@@ -25,15 +25,25 @@ const DEFAULTS = {
 const modelId = value => value?.replace(/\[[^\]]*\]$/, '');
 export const dshChannelModel = channel => modelId(channel.modelSlots?.default || channel.models?.[0]);
 
+// Keep preflight and launch on the same protocol priority. Do not fall through to
+// a different endpoint when the chosen one needs an unsupported auth header.
+const directProtocol = channel => Object.keys(APIS).find(each => channel.endpoints?.[each] !== undefined);
+export function dshChannelProtocol(channel) {
+  if (channel.transport === 'gateway') return 'openai';
+  const protocol = directProtocol(channel);
+  const naturalAuth = protocol === 'anthropic' ? 'x-api-key' : protocol === 'gemini' ? 'x-goog-api-key' : 'bearer';
+  if (channel.authHeader && channel.authHeader !== 'auto' && channel.authHeader !== naturalAuth) return undefined;
+  return protocol;
+}
+
 export function dshChannelOverlay(channel, gatewayEndpoint, retainedModels = []) {
   const model = dshChannelModel(channel);
   if (!model) throw new AgentError('channel-model-required', 'DSH ACP needs a default model on its shared channel');
   const gateway = channel.transport === 'gateway';
   if (gateway && !gatewayEndpoint) throw new AgentError('gateway-unavailable', 'the DSH ACP channel gateway is not running');
-  const protocol = gateway ? 'openai' : Object.keys(APIS).find(each => channel.endpoints?.[each] !== undefined);
-  if (!protocol) throw new AgentError('channel-unfit', 'DSH ACP cannot use this channel protocol');
-  const naturalAuth = protocol === 'anthropic' ? 'x-api-key' : protocol === 'gemini' ? 'x-goog-api-key' : 'bearer';
-  if (!gateway && channel.authHeader && channel.authHeader !== 'auto' && channel.authHeader !== naturalAuth) {
+  const protocol = dshChannelProtocol(channel);
+  if (!protocol) {
+    if (!directProtocol(channel)) throw new AgentError('channel-unfit', 'DSH ACP cannot use this channel protocol');
     throw new AgentError('channel-unfit', 'use the shared gateway for this channel\'s nonstandard authentication header');
   }
   let baseURL = gateway ? gatewayEndpoint.v1Url : (channel.endpoints[protocol] || DEFAULTS[protocol]);

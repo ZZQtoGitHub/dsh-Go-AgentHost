@@ -5,6 +5,7 @@ import { cleanAgentDiagnostic } from '../lib/agents/diagnostics.js';
 import { createDsh } from '../lib/dsh.js';
 import { fingerprint, parseLink } from '../lib/gateway/gateway.js';
 import { DEFAULT_DATA_ROOT, findHost } from '../lib/instance.js';
+import { personalOptions } from '../lib/personal-cli.js';
 import { startAgentHost, VERSION } from '../lib/server.js';
 import { setAutostart } from '../lib/service/autostart.js';
 import { contentHash, install, readInstalled, RUNNER, start, stop, uninstall } from '../lib/service/install.js';
@@ -17,6 +18,8 @@ const USAGE = `usage: dsh-go-agents <command> [--data <dir>]
   update             make this package the version to run
   uninstall          take it off this computer; its data stays
   serve              run here until interrupted [--host] [--port]
+                     ABC via stock client by default; --personal off disables it
+                     --personal ABC also enables selected APIs (loopback, explicit --data only)
   pair               create a pairing link [--relay <url>] [--relay-token <tok>] [--json]
   join <link>        join another computer [--relay-token <tok>] [--json]
   relay              status | set <url> [--token <tok>] | on | off [--json]
@@ -63,11 +66,11 @@ function formatRelay(relay) {
 }
 
 const commands = {
-  async serve({ host, port, dataRoot }) {
+  async serve({ host, port, dataRoot, hub }) {
     const supervised = process.env.DSH_GO_HOST_SUPERVISED === '1';
     delete process.env.DSH_GO_HOST_SUPERVISED; // not for the agents it starts
     const service = await startAgentHost({
-      host, port, dataRoot, logger: { debug: log, warn: log },
+      host, port, dataRoot, hub, logger: { debug: log, warn: log },
       ...supervised ? { build: await contentHash(), onRestart: () => process.exit(RESTART) } : {},
     });
     const end = () => { service.close().catch(failure => { log(failure.message); process.exitCode = 1; }); };
@@ -261,6 +264,7 @@ try {
     allowPositionals: true,
     options: {
       host: { type: 'string' }, port: { type: 'string', default: '0' }, data: { type: 'string' },
+      personal: { type: 'string' },
       id: { type: 'string', default: VERSION }, json: { type: 'boolean' }, version: { type: 'boolean' },
       relay: { type: 'string' }, 'relay-token': { type: 'string' }, token: { type: 'string' },
       server: { type: 'string' }, email: { type: 'string' }, password: { type: 'string' }, provider: { type: 'string' },
@@ -276,7 +280,7 @@ try {
     const dataRoot = values.data && resolve(values.data);
     const args = ['--port', values.port, ...values.host ? ['--host', values.host] : [], ...dataRoot ? ['--data', dataRoot] : []];
     await commands[command]({
-      host: values.host, port, dataRoot, args, rest, id: values.id, json: values.json,
+      host: values.host, port, dataRoot, args, rest, id: values.id, json: values.json, hub: personalOptions(command, values),
       relay: values.relay, relayToken: values['relay-token'], token: values.token,
       server: values.server, email: values.email, password: values.password, provider: values.provider,
     });
