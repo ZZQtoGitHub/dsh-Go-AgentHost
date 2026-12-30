@@ -4,6 +4,8 @@
 
 > 项目主体位于 [`runtime/agent-host`](runtime/agent-host)。它是一个纯 Node.js ESM 包，不依赖 Go 编译器，也没有 npm 运行时依赖。
 
+另有独立的 [DSH Web 删除适配器 0.0.3](runtime/dsh-go-delete/README.md)，供 dsh-go 通过 SSH 启动 Linux DSH Web 时使用。它保留交接保护并恢复 Web 默认的插件热重载，不随 Agent Host 安装或启动。
+
 ## 能力概览
 
 - **会话托管**：Agent 进程与客户端连接解耦；客户端断开只取消订阅，会话继续运行，重新连接后可恢复同一会话。

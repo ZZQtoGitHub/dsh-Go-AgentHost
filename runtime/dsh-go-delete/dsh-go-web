@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -I
+"""Linux only. Also usable via a private symlink named dsh. No sidecar."""
+import fcntl, os, pathlib, subprocess, sys
+
+base = pathlib.Path(__file__).resolve().parent
+# Never look up our own name in PATH. This host has two npm installations;
+# use the same Node and CLI as the original managed Web, including on SSH.
+node, dsh = '/usr/local/bin/node', '/usr/local/bin/dsh'
+if not all(os.path.isfile(p) and os.access(p, os.X_OK) for p in (node, dsh)):
+    sys.exit('GO_DELETE_INCOMPATIBLE: missing /usr/local/bin/node or /usr/local/bin/dsh')
+if os.path.samefile(dsh, __file__):
+    sys.exit('GO_DELETE_INCOMPATIBLE: the original /usr/local/bin/dsh must not be replaced')
+args = sys.argv[1:]
+if pathlib.Path(sys.argv[0]).name == 'dsh':
+    # Only Web launches use the adapter. Keep argv, exit status and PID for
+    # stock commands, including `plugin --profile web` and `dsh check`.
+    original = args
+    if args[:2] == ['--profile', 'web']:
+        args = ['web', *args[2:]]
+    elif args[:1] == ['--profile=web']:
+        args = ['web', *args[1:]]
+    info = {'--help', '-h', '--version', '-V', '--dump-config', '--dump-config-schema', '--dump-default-config'}
+    if args[:1] != ['web'] or (len(args) == 2 and args[1] in info):
+        os.execv(node, [node, dsh, *original])
+elif args == ['check']:
+    os.execv(node,[node,str(base/'check.mjs'),dsh])
+if args[:1] != ['web']: sys.exit('Usage: dsh-go-web check | web [--host 127.0.0.1] [--port N] [--no-open]')
+args=args[1:]; port='0'; host='127.0.0.1'
+while args:
+    key=args.pop(0)
+    if key=='--no-open': continue
+    if key.startswith(('--port=', '--host=')):
+        key, value = key.split('=', 1)
+    else:
+        value = args.pop(0) if args else ''
+    if key=='--port' and len(value)<=5 and value.isascii() and value.isdigit() and int(value)<=65535: port=value
+    elif key=='--host' and value==host: pass
+    else: sys.exit('Only loopback Web launch options are accepted')
+home=pathlib.Path(os.environ.get('DSH_HOME') or pathlib.Path.home()/'.dsh').resolve(strict=True)
+fd=os.open(home,os.O_DIRECTORY|os.O_RDONLY)
+try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError: sys.exit('GO_DELETE_BUSY: home already owned; no new Web started')
+os.set_inheritable(fd,True)
+
+# Refuse a plain Web using the same home. Resolve defaults in the other
+# process's environment, not ours: tests and other accounts can override HOME.
+for proc in pathlib.Path('/proc').iterdir():
+    if not proc.name.isdecimal() or int(proc.name)==os.getpid(): continue
+    try:
+        if proc.stat().st_uid!=os.geteuid(): continue
+        cmd=(proc/'cmdline').read_bytes().decode(errors='replace').split('\0')
+    except (FileNotFoundError,ProcessLookupError): continue
+    for i,part in enumerate(cmd[:10]):
+        if pathlib.Path(part).name!='dsh' and not part.endswith('/dsh/lib/bin.js'): continue
+        if not ('web' in cmd[i+1:] or '--profile=web' in cmd[i+1:]): continue
+        try:
+            raw=(proc/'environ').read_bytes().split(b'\0')
+            setting=next((item[9:] for item in raw if item.startswith(b'DSH_HOME=')),None)
+            owner=next((item[5:] for item in raw if item.startswith(b'HOME=')),None)
+            if not setting and not owner: sys.exit('GO_DELETE_BUSY: cannot verify existing Web ownership')
+            running_home=pathlib.Path(os.fsdecode(setting)) if setting else pathlib.Path(os.fsdecode(owner))/'.dsh'
+            if not running_home.is_absolute(): running_home=(proc/'cwd').resolve(strict=True)/running_home
+            running_home=running_home.resolve()
+        except (FileNotFoundError,ProcessLookupError): continue
+        except PermissionError: sys.exit('GO_DELETE_BUSY: cannot verify existing Web ownership')
+        if running_home==home:
+            sys.exit('GO_DELETE_BUSY: existing DSH Web PID '+proc.name+'; no hot injection or second Web')
+        break
+backup = subprocess.run([sys.executable, '-I', str(base/'backup.py'), str(home), str(pathlib.Path.home().resolve())], check=False)
+if backup.returncode:
+    sys.exit(backup.returncode)
+os.execv(node,[node,'--import',str(base/'boot.mjs'),dsh,'web','--patch',str(base/'web.yml'),
+              '--host',host,'--port',port,'--no-open'])
