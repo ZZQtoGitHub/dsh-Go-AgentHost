@@ -26,7 +26,8 @@ export class RtcChunkError extends Error {
   }
 }
 
-function asBuffer(data) {
+// Shared by the gateway and host tunnel. Keep views scoped to their byte range.
+export function asBuffer(data) {
   if (Buffer.isBuffer(data)) return data;
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);

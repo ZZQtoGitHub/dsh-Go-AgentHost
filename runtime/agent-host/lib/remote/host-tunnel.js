@@ -12,7 +12,7 @@ import { readAgentImage } from '../agents/image-bytes.js';
 import { takeFrames, watchFrames } from '../agents/link.js';
 import { watchAgent } from '../agents/watch.js';
 import { NoiseSession } from '../gateway/noise.js';
-import { RtcChunkCodec } from '../gateway/p2p.js';
+import { asBuffer, RtcChunkCodec } from '../gateway/p2p.js';
 import { defaultStunIceServers, hasRtcFactory, mergeIceServers, resolveRtcFactory } from '../gateway/rtc.js';
 import {
   acceptNegotiatedCapabilities, classifyControlClose, createControlFrame, createNoisePrologue,
@@ -43,14 +43,6 @@ export function allowedFeed(name) {
   if (typeof name !== 'string') return false;
   const own = name.slice(name.indexOf('/') + 1);
   return own === 'hive' || own === 'talk' || own.startsWith('t/') || own.startsWith('to/');
-}
-
-function asBuffer(data) {
-  if (Buffer.isBuffer(data)) return data;
-  if (data instanceof ArrayBuffer) return Buffer.from(data);
-  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  if (typeof data === 'string') return Buffer.from(data, 'utf8');
-  return Buffer.alloc(0);
 }
 
 function listenEvent(target, event, handler) {
