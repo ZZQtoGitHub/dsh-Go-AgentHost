@@ -1,0 +1,7 @@
+*
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/install.sh
+!/repo_git.py
+!/test_repo_git.py
