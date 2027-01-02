@@ -220,6 +220,8 @@ export class AgentHub {
   #backendMap;
   #specs = new Map();
   #dshLaunch = new AsyncLocalStorage();
+  // Keep only the binding decision, not the launch environment or a reusable session id.
+  #channelBoundDshSessions = new WeakSet();
   #baseCommands = new Map();
   #agyOauthStatus;
   #mcpServers;
@@ -475,7 +477,10 @@ export class AgentHub {
             let session;
             try {
               session = await open(target, host);
-              if (route) await ensureDshChannelModel(session, route);
+              if (route) {
+                await ensureDshChannelModel(session, route);
+                this.#channelBoundDshSessions.add(session);
+              }
               return session;
             } catch (error) {
               if (session) await this.#disposeSession(`acp:dsh/${session.ref.sessionId}`, session);
@@ -2595,11 +2600,12 @@ export class AgentHub {
         });
         try {
           if (!sessionId) {
+            const opened = this.#require(key);
             const defaults = await this.#peerDefaults.of(backendId);
-            // ACP applies its channel route during open. Room/peer defaults run
-            // afterward and can otherwise silently switch a bound DSH session
-            // back to deepseek-official before its first prompt.
-            const channelBound = backendId === 'acp:dsh' && Boolean(this.#resolveDshChannel(this.#vendor));
+            this.#require(key, opened.instanceId);
+            // The registry may have changed in either direction since backend.open.
+            // Only suppress the model default if this particular launch used a channel.
+            const channelBound = backendId === 'acp:dsh' && this.#channelBoundDshSessions.has(opened.session);
             const setup = mode ? { model: defaults.model, effort: defaults.effort } : defaults;
             await this.#setUp(key, peerSetupDefaults(setup, channelBound));
           }
